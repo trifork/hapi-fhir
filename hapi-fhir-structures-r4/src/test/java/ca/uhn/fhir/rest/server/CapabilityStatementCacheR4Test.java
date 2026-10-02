@@ -2,6 +2,7 @@ package ca.uhn.fhir.rest.server;
 
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.rest.annotation.Metadata;
+import ca.uhn.fhir.rest.api.Constants;
 import ca.uhn.fhir.rest.api.server.RequestDetails;
 import ca.uhn.fhir.rest.server.method.ConformanceMethodBinding;
 import ca.uhn.fhir.rest.server.provider.HashMapResourceProvider;
@@ -49,6 +50,47 @@ public class CapabilityStatementCacheR4Test {
 		await().until(() -> Thread.getAllStackTraces().keySet().stream()
 			 .map(Thread::getName)
 			 .noneMatch(t -> t.startsWith(ConformanceMethodBinding.CACHE_THREAD_PREFIX)));
+	}
+
+	@Test
+	void testForwardedHostAffectsGenerationAndCachingButForwardedForDoesNot() {
+		myServerExtension.getRestfulServer().setServerAddressStrategy(ApacheProxyAddressStrategy.forHttp());
+		myServerExtension.getRestfulServer().getServerConformanceMethod().setCacheMillis(60_000);
+
+		CapabilityStatement first = fetchCapabilityStatement("first.example", "192.0.2.1", true);
+		CapabilityStatement second = fetchCapabilityStatement("second.example", "192.0.2.1", true);
+		assertThat(first.getImplementation().getUrl()).isEqualTo("http://first.example/");
+		assertThat(second.getImplementation().getUrl()).isEqualTo("http://second.example/");
+
+		// The last cached statement belongs to second.example and must not be returned for first.example.
+		CapabilityStatement changedHost = fetchCapabilityStatement("first.example", "192.0.2.1", false);
+		assertThat(changedHost.getImplementation().getUrl()).isEqualTo(first.getImplementation().getUrl());
+		assertThat(changedHost.getId()).isNotEqualTo(second.getId());
+
+		CapabilityStatement changedClient = fetchCapabilityStatement("first.example", "192.0.2.2", false);
+		assertThat(changedClient.getId()).isEqualTo(changedHost.getId());
+		assertThat(changedClient.getImplementation().getUrl()).isEqualTo(changedHost.getImplementation().getUrl());
+
+		CapabilityStatement regenerated = fetchCapabilityStatement("first.example", "192.0.2.2", true);
+		assertThat(regenerated.getId()).isNotEqualTo(changedClient.getId());
+		assertThat(regenerated.getImplementation().getUrl()).isEqualTo(changedClient.getImplementation().getUrl());
+
+		// Ignore the ID and timestamp assigned on each generation when comparing different client addresses.
+		first.setId((String) null);
+		first.setDate(null);
+		regenerated.setId((String) null);
+		regenerated.setDate(null);
+		assertThat(regenerated.equalsDeep(first)).isTrue();
+	}
+
+	private CapabilityStatement fetchCapabilityStatement(String theHost, String theClientAddress, boolean theNoCache) {
+		var request = myServerExtension.getFhirClient().capabilities().ofType(CapabilityStatement.class)
+			.withAdditionalHeader(Constants.HEADER_X_FORWARDED_HOST, theHost)
+			.withAdditionalHeader(Constants.HEADER_X_FORWARDED_FOR, theClientAddress);
+		if (theNoCache) {
+			request.withAdditionalHeader(Constants.HEADER_CACHE_CONTROL, Constants.CACHE_CONTROL_NO_CACHE);
+		}
+		return request.execute();
 	}
 
 	private static class MyCapabilityStatementProvider extends ServerCapabilityStatementProvider {

@@ -7,21 +7,26 @@ import ca.uhn.fhir.rest.api.Constants;
 import ca.uhn.fhir.rest.api.RequestTypeEnum;
 import ca.uhn.fhir.rest.api.server.IRestfulServer;
 import ca.uhn.fhir.rest.api.server.RequestDetails;
+import ca.uhn.fhir.rest.server.ApacheProxyAddressStrategy;
 import ca.uhn.fhir.rest.server.servlet.ServletRequestDetails;
 import com.google.common.collect.Lists;
 import jakarta.servlet.http.HttpServletRequest;
 import org.hl7.fhir.instance.model.api.IBaseConformance;
+import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Answers;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.mock.web.MockHttpServletRequest;
 
 import java.lang.reflect.Method;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
@@ -60,6 +65,59 @@ public class ConformanceMethodBindingTest {
 		verify(provider, times(1)).getServerConformance(any(), any());
 		conformanceMethodBinding.invokeServer(mock(IRestfulServer.class, RETURNS_DEEP_STUBS), mySrd, new Object[]{mock(HttpServletRequest.class), mock(RequestDetails.class)});
 		verify(provider, times(1)).getServerConformance(any(), any());
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+		"X-Forwarded-For, 192.0.2.1, 192.0.2.2, false",
+		"X-Forwarded-Host, first.example, second.example, true",
+		"X-Forwarded-Proto, http, https, true",
+		"X-Forwarded-Port, 8080, 8443, true",
+		"X-Forwarded-Prefix, /first, /second, true"
+	})
+	void invokeServerCached_variesByResolvedServerBase(String theHeader, String theFirstValue, String theSecondValue,
+		boolean theBaseChanges)
+		throws NoSuchMethodException {
+		TestResourceProvider provider = init(new TestResourceProvider());
+		IRestfulServer<?> server = mock(IRestfulServer.class);
+		MockHttpServletRequest firstRequest = new MockHttpServletRequest("GET", "/metadata");
+		firstRequest.addHeader(theHeader, theFirstValue);
+		ServletRequestDetails firstRequestDetails = new ServletRequestDetails();
+		firstRequestDetails.setServletRequest(firstRequest);
+		MockHttpServletRequest secondRequest = new MockHttpServletRequest("GET", "/metadata");
+		secondRequest.addHeader(theHeader, theSecondValue);
+		ServletRequestDetails secondRequestDetails = new ServletRequestDetails();
+		secondRequestDetails.setServletRequest(secondRequest);
+		ApacheProxyAddressStrategy addressStrategy = ApacheProxyAddressStrategy.forHttp();
+		firstRequestDetails.setFhirServerBase(addressStrategy.determineServerBase(null, firstRequest));
+		secondRequestDetails.setFhirServerBase(addressStrategy.determineServerBase(null, secondRequest));
+
+		try {
+			IBaseResource firstResponse = conformanceMethodBinding.invokeServer(server, firstRequestDetails,
+				new Object[]{firstRequest, firstRequestDetails}).getResources(0, 1).get(0);
+			IBaseResource secondResponse = conformanceMethodBinding.invokeServer(server, secondRequestDetails,
+				new Object[]{secondRequest, secondRequestDetails}).getResources(0, 1).get(0);
+
+			if (theBaseChanges) {
+				assertThat(secondResponse).isNotSameAs(firstResponse);
+			} else {
+				assertThat(secondResponse).isSameAs(firstResponse);
+			}
+			IBaseResource repeatedResponse = conformanceMethodBinding.invokeServer(server, secondRequestDetails,
+				new Object[]{secondRequest, secondRequestDetails}).getResources(0, 1).get(0);
+			assertThat(repeatedResponse).isSameAs(secondResponse);
+			verify(provider, times(theBaseChanges ? 2 : 1)).getServerConformance(any(), any());
+
+			// Explicitly bypass the cache to confirm that the provider can generate a fresh instance.
+			secondRequest.addHeader(Constants.HEADER_CACHE_CONTROL, Constants.CACHE_CONTROL_NO_CACHE);
+			IBaseResource uncachedResponse = conformanceMethodBinding.invokeServer(server, secondRequestDetails,
+				new Object[]{secondRequest, secondRequestDetails}).getResources(0, 1).get(0);
+
+			assertThat(uncachedResponse).isNotSameAs(secondResponse);
+			verify(provider, times(theBaseChanges ? 3 : 2)).getServerConformance(any(), any());
+		} finally {
+			conformanceMethodBinding.close();
+		}
 	}
 
 	@Test

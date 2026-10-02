@@ -43,6 +43,7 @@ import jakarta.annotation.Nonnull;
 import org.hl7.fhir.instance.model.api.IBaseConformance;
 
 import java.lang.reflect.Method;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
@@ -58,8 +59,7 @@ public class ConformanceMethodBinding extends BaseResourceReturningMethodBinding
 	 * even applicable to other bindings. It's particularly important for this
 	 * operation though, so a one-off is fine for now
 	 */
-	private final AtomicReference<IBaseConformance> myCachedResponse = new AtomicReference<>();
-	private final AtomicLong myCachedResponseExpires = new AtomicLong(0L);
+	private final AtomicReference<CachedResponse> myCachedResponse = new AtomicReference<>();
 	private final ExecutorService myThreadPool;
 	private long myCacheMillis = 60 * 1000;
 
@@ -137,21 +137,26 @@ public class ConformanceMethodBinding extends BaseResourceReturningMethodBinding
 			IRestfulServer<?> theServer, RequestDetails theRequest, Object[] theMethodParams)
 			throws BaseServerResponseException {
 		IBaseConformance conf;
+		String serverBase = theRequest.getFhirServerBase();
 
 		CacheControlDirective cacheControlDirective =
 				new CacheControlDirective().parse(theRequest.getHeaders(Constants.HEADER_CACHE_CONTROL));
 
 		if (cacheControlDirective.isNoCache()) conf = null;
 		else {
-			conf = myCachedResponse.get();
+			CachedResponse cachedResponse = myCachedResponse.get();
+			// Generated URLs depend on the configured address strategy, including any forwarded headers it uses.
+			conf = cachedResponse != null && Objects.equals(serverBase, cachedResponse.myServerBase)
+					? cachedResponse.myResponse
+					: null;
 			if (HapiSystemProperties.isTestModeEnabled()) {
 				conf = null;
 			}
 			if (conf != null) {
-				long expires = myCachedResponseExpires.get();
+				long expires = cachedResponse.myExpires.get();
 				if (expires < System.currentTimeMillis()) {
-					myCachedResponseExpires.set(System.currentTimeMillis() + getCacheMillis());
-					myThreadPool.submit(() -> createCapabilityStatement(theRequest, theMethodParams));
+					cachedResponse.myExpires.set(System.currentTimeMillis() + getCacheMillis());
+					myThreadPool.submit(() -> createCapabilityStatement(theRequest, theMethodParams, serverBase));
 				}
 			}
 		}
@@ -176,13 +181,14 @@ public class ConformanceMethodBinding extends BaseResourceReturningMethodBinding
 		}
 
 		if (conf == null) {
-			conf = createCapabilityStatement(theRequest, theMethodParams);
+			conf = createCapabilityStatement(theRequest, theMethodParams, serverBase);
 		}
 
 		return new SimpleBundleProvider(conf);
 	}
 
-	private IBaseConformance createCapabilityStatement(RequestDetails theRequest, Object[] theMethodParams) {
+	private IBaseConformance createCapabilityStatement(
+			RequestDetails theRequest, Object[] theMethodParams, String theServerBase) {
 		IBaseConformance conf = (IBaseConformance) invokeServerMethod(theRequest, theMethodParams);
 
 		// Interceptor hook: SERVER_CAPABILITY_STATEMENT_GENERATED
@@ -200,11 +206,23 @@ public class ConformanceMethodBinding extends BaseResourceReturningMethodBinding
 		}
 
 		if (myCacheMillis > 0) {
-			myCachedResponse.set(conf);
-			myCachedResponseExpires.set(System.currentTimeMillis() + getCacheMillis());
+			myCachedResponse.set(
+					new CachedResponse(theServerBase, conf, System.currentTimeMillis() + getCacheMillis()));
 		}
 
 		return conf;
+	}
+
+	private static class CachedResponse {
+		private final String myServerBase;
+		private final IBaseConformance myResponse;
+		private final AtomicLong myExpires;
+
+		private CachedResponse(String theServerBase, IBaseConformance theResponse, long theExpires) {
+			myServerBase = theServerBase;
+			myResponse = theResponse;
+			myExpires = new AtomicLong(theExpires);
+		}
 	}
 
 	@Override
